@@ -1,0 +1,628 @@
+{
+  "name": "ONAXALE - Recordatorios de turnos por WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## ONAXALE - Piel Sana · Recordatorios de turnos\n\n**Flujo híbrido n8n + WhatsApp Cloud API** (1 vez por día, 18:00, America/Argentina/Cordoba):\n\n1. Lee los turnos de **mañana** en Google Calendar (ej. `19:00hs maira`).\n2. Parsea hora y cliente; descarta títulos que no son turnos.\n3. Busca el contacto en Google Contacts y normaliza el teléfono a `549...`.\n4. Busca `HH:MMhs.png` en Drive, carpeta **horarios recordatorios**.\n5. Sube la imagen a `/media` y envía la plantilla `recordatorio_turno` (`es_AR`). No espera respuesta.\n6. Los turnos sin teléfono o sin imagen se registran como omitidos y el lote sigue.\n7. Genera un resumen diario de envíos.\n\n**Configuración:** credenciales de Google en cada nodo de Google. IDs y token por variables de entorno (`$env.*`, ver `.env.example`). Si n8n bloquea `$env`, usar `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`.\n\n> ⚠️ **No conectar el número real de WhatsApp Business del celular** sin Coexistencia o una migración planificada: podría desconectarlo de la app móvil. Usar el número de prueba de Meta.",
+        "height": 380,
+        "width": 760,
+        "color": 7
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000001",
+      "name": "Nota — Flujo y advertencia",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -420
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 18,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000002",
+      "name": "Schedule Trigger — Diario 18:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Calcula la ventana del día siguiente en America/Argentina/Cordoba (UTC-3 fijo).\nconst TZ = 'America/Argentina/Cordoba';\nconst OFFSET = '-03:00';\n\nconst hoy = new Intl.DateTimeFormat('en-CA', {\n  timeZone: TZ,\n  year: 'numeric',\n  month: '2-digit',\n  day: '2-digit',\n}).format(new Date());\n\nconst [y, m, d] = hoy.split('-').map(Number);\nconst manana = new Date(Date.UTC(y, m - 1, d + 1));\nconst fechaMañana = manana.toISOString().slice(0, 10);\n\nreturn [\n  {\n    json: {\n      fechaHoy: hoy,\n      fechaMañana,\n      timeMin: fechaMañana + 'T00:00:00' + OFFSET,\n      timeMax: fechaMañana + 'T23:59:59' + OFFSET,\n      timezone: TZ,\n    },\n  },\n];"
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000003",
+      "name": "Code — Calcular Ventana de Mañana",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $env.GOOGLE_CALENDAR_ID }}"
+        },
+        "returnAll": true,
+        "timeMin": "={{ $json.timeMin }}",
+        "timeMax": "={{ $json.timeMax }}",
+        "options": {
+          "singleEvents": true,
+          "orderBy": "startTime",
+          "timeZone": {
+            "__rl": true,
+            "mode": "id",
+            "value": "America/Argentina/Cordoba"
+          }
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000004",
+      "name": "Google Calendar — Leer Turnos de Mañana",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        560,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Parsea títulos de turno como \"19:00hs maira\", \"19:00 hs maira\" o \"9:00hs maira\".\n// Los eventos que no tienen formato de turno válido se descartan.\nconst fechaMañana = $('Code — Calcular Ventana de Mañana').first().json.fechaMañana;\nconst patron = /^(\\d{1,2})\\s*[:.]\\s*(\\d{2})\\s*hs\\.?\\s*[-–:]?\\s*(.+)$/i;\nconst salida = [];\n\n$input.all().forEach((item, index) => {\n  const titulo = String(item.json.summary || '').trim();\n  const match = titulo.match(patron);\n  if (!match) return;\n\n  const hora = Number(match[1]);\n  const minuto = Number(match[2]);\n  if (hora > 23 || minuto > 59) return;\n\n  const nombreCliente = match[3].replace(/\\s+/g, ' ').trim();\n  if (!nombreCliente) return;\n\n  const horario = String(hora).padStart(2, '0') + ':' + String(minuto).padStart(2, '0') + 'hs';\n  const inicio = item.json.start || {};\n\n  salida.push({\n    json: {\n      eventoId: item.json.id || '',\n      titulo,\n      fechaMañana,\n      inicioTurno: inicio.dateTime || inicio.date || '',\n      horario,\n      archivoDrive: horario + '.png',\n      nombreCliente,\n    },\n    pairedItem: { item: index },\n  });\n});\n\nreturn salida;"
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000005",
+      "name": "Code — Parsear Turno (Hora y Cliente)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "contact",
+        "operation": "getAll",
+        "returnAll": true,
+        "fields": [
+          "names",
+          "phoneNumbers"
+        ],
+        "useQuery": true,
+        "query": "={{ $json.nombreCliente }}",
+        "rawData": false,
+        "options": {}
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000006",
+      "name": "Google Contacts — Buscar Contacto",
+      "type": "n8n-nodes-base.googleContacts",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        300
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Asocia cada turno con su contacto, elige el mejor match y normaliza el teléfono\n// al formato de WhatsApp Cloud API para Argentina: 549 + característica + número (sin 0 ni 15).\n// Devuelve exactamente un item por turno.\nconst turnos = $('Code — Parsear Turno (Hora y Cliente)').all();\nconst contactos = $input.all();\n\nconst limpiarNombre = (s) =>\n  String(s || '')\n    .normalize('NFD')\n    .replace(/[\\u0300-\\u036f]/g, '')\n    .toLowerCase()\n    .replace(/[^a-z0-9ñ\\s]/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n\nconst indiceOrigen = (item, fallback) => {\n  const p = item.pairedItem;\n  if (typeof p === 'number') return p;\n  if (p && typeof p.item === 'number') return p.item;\n  if (Array.isArray(p) && p.length && typeof p[0].item === 'number') return p[0].item;\n  return fallback;\n};\n\nconst nombreDe = (c) => {\n  const n = Array.isArray(c.names) ? c.names[0] || {} : c.names || {};\n  return n.displayName || [n.givenName, n.familyName].filter(Boolean).join(' ') || '';\n};\n\nconst telefonosDe = (c) =>\n  (Array.isArray(c.phoneNumbers) ? c.phoneNumbers : [])\n    .map((p) => (typeof p === 'string' ? p : p.canonicalForm || p.value))\n    .filter(Boolean);\n\nfunction normalizarAR(raw) {\n  let d = String(raw || '').replace(/\\D/g, '');\n  if (!d) return { ok: false, motivo: 'El contacto no tiene teléfono' };\n  if (d.startsWith('00')) d = d.slice(2);\n  if (d.startsWith('54')) {\n    d = d.slice(2);\n    if (d.startsWith('9')) d = d.slice(1);\n  }\n  while (d.startsWith('0')) d = d.slice(1);\n  if (d.length === 12) {\n    for (const largoArea of [2, 3, 4]) {\n      if (d.slice(largoArea, largoArea + 2) === '15') {\n        d = d.slice(0, largoArea) + d.slice(largoArea + 2);\n        break;\n      }\n    }\n  }\n  if (d.length !== 10) {\n    return { ok: false, motivo: 'Teléfono con formato argentino inválido (se esperaban 10 dígitos nacionales)' };\n  }\n  return { ok: true, telefono: '549' + d };\n}\n\n// Agrupar contactos por turno de origen\nconst porTurno = turnos.map(() => []);\ncontactos.forEach((item, i) => {\n  let idx = indiceOrigen(item, -1);\n  if (idx < 0 || idx >= turnos.length) {\n    idx = contactos.length === turnos.length ? i : -1;\n  }\n  if (idx >= 0) porTurno[idx].push(item.json || {});\n});\n\nreturn turnos.map((turno, idx) => {\n  const base = { ...turno.json };\n  const buscado = limpiarNombre(base.nombreCliente);\n  const candidatos = porTurno[idx].filter((c) => !c.error && (c.names || c.phoneNumbers || c.resourceName));\n  const errorApi = porTurno[idx].find((c) => c.error);\n\n  const conNombre = candidatos.map((c) => ({ c, nombre: limpiarNombre(nombreDe(c)) }));\n  let elegidos = conNombre.filter((x) => x.nombre === buscado);\n  let tipoMatch = 'exacto';\n  if (elegidos.length === 0) {\n    elegidos = conNombre.filter(\n      (x) => x.nombre && (x.nombre.split(' ').includes(buscado) || x.nombre.startsWith(buscado + ' ')),\n    );\n    tipoMatch = 'parcial';\n  }\n\n  const resultado = (valido, telefono, motivo, contacto) => ({\n    json: {\n      ...base,\n      contactoEncontrado: contacto || '',\n      telefonoValido: valido,\n      telefonoE164: telefono || '',\n      motivoError: motivo || '',\n    },\n    pairedItem: { item: idx },\n  });\n\n  if (elegidos.length === 0) {\n    const motivo = errorApi\n      ? 'Error al consultar Google Contacts: ' + errorApi.error\n      : 'No se encontró el contacto \"' + base.nombreCliente + '\"';\n    return resultado(false, '', motivo, '');\n  }\n\n  const nombresDistintos = new Set(elegidos.map((x) => x.nombre));\n  if (nombresDistintos.size > 1) {\n    return resultado(false, '', 'Nombre ambiguo: hay varios contactos que coinciden con \"' + base.nombreCliente + '\"', '');\n  }\n\n  const telefonos = [...new Set(elegidos.flatMap((x) => telefonosDe(x.c)).map((t) => normalizarAR(t)).filter((r) => r.ok).map((r) => r.telefono))];\n  const contacto = nombreDe(elegidos[0].c);\n\n  if (telefonos.length === 0) {\n    const crudos = elegidos.flatMap((x) => telefonosDe(x.c));\n    const motivo = crudos.length ? normalizarAR(crudos[0]).motivo : 'El contacto no tiene teléfono';\n    return resultado(false, '', motivo, contacto);\n  }\n  if (telefonos.length > 1) {\n    return resultado(false, '', 'El contacto tiene varios teléfonos distintos; revisar manualmente', contacto);\n  }\n\n  const r = resultado(true, telefonos[0], '', contacto);\n  r.json.tipoMatch = tipoMatch;\n  return r;\n});"
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000007",
+      "name": "Code — Normalizar Teléfono E.164 (AR)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1f0a001-0000-4000-8000-000000000001",
+              "leftValue": "={{ $json.telefonoValido }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000008",
+      "name": "IF — ¿Teléfono Válido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5e700001-0000-4000-8000-000000000001",
+              "name": "estado",
+              "value": "omitido_telefono",
+              "type": "string"
+            },
+            {
+              "id": "5e700001-0000-4000-8000-000000000002",
+              "name": "motivo",
+              "value": "={{ $json.motivoError || 'Teléfono inválido o contacto no encontrado' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000009",
+      "name": "Set — Registrar Turno Omitido",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1960,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "fileFolder",
+        "operation": "search",
+        "searchMethod": "query",
+        "queryString": "={{ \"name = '\" + $json.archivoDrive + \"' and mimeType = 'image/png'\" }}",
+        "returnAll": false,
+        "limit": 5,
+        "filter": {
+          "folderId": {
+            "__rl": true,
+            "mode": "id",
+            "value": "={{ $env.GOOGLE_DRIVE_HORARIOS_FOLDER_ID }}"
+          },
+          "whatToSearch": "files"
+        },
+        "options": {
+          "fields": [
+            "id",
+            "name",
+            "mimeType"
+          ]
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000010",
+      "name": "Google Drive — Buscar Imagen del Horario",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        1960,
+        300
+      ],
+      "alwaysOutputData": true,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1f0a002-0000-4000-8000-000000000002",
+              "leftValue": "={{ $json.id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000011",
+      "name": "IF — ¿Imagen Encontrada?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "5e700002-0000-4000-8000-000000000001",
+              "name": "estado",
+              "value": "omitido_imagen",
+              "type": "string"
+            },
+            {
+              "id": "5e700002-0000-4000-8000-000000000002",
+              "name": "motivo",
+              "value": "No se encontró la imagen del horario en la carpeta 'horarios recordatorios'",
+              "type": "string"
+            },
+            {
+              "id": "5e700002-0000-4000-8000-000000000003",
+              "name": "horario",
+              "value": "={{ $('Code — Normalizar Teléfono E.164 (AR)').item.json.horario }}",
+              "type": "string"
+            },
+            {
+              "id": "5e700002-0000-4000-8000-000000000004",
+              "name": "archivoDrive",
+              "value": "={{ $('Code — Normalizar Teléfono E.164 (AR)').item.json.archivoDrive }}",
+              "type": "string"
+            },
+            {
+              "id": "5e700002-0000-4000-8000-000000000005",
+              "name": "nombreCliente",
+              "value": "={{ $('Code — Normalizar Teléfono E.164 (AR)').item.json.nombreCliente }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000012",
+      "name": "Set — Registrar Imagen Faltante",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        2520,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "file",
+        "operation": "download",
+        "fileId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $json.id }}"
+        },
+        "options": {
+          "binaryPropertyName": "data"
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000013",
+      "name": "Google Drive — Descargar Imagen PNG",
+      "type": "n8n-nodes-base.googleDrive",
+      "typeVersion": 3,
+      "position": [
+        2520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v21.0/{{ $env.WHATSAPP_PHONE_NUMBER_ID }}/media",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WHATSAPP_ACCESS_TOKEN }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formData",
+              "name": "messaging_product",
+              "value": "whatsapp"
+            },
+            {
+              "parameterType": "formData",
+              "name": "type",
+              "value": "image/png"
+            },
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000014",
+      "name": "HTTP Request — Subir Imagen a WhatsApp Cloud API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2800,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://graph.facebook.com/v21.0/{{ $env.WHATSAPP_PHONE_NUMBER_ID }}/messages",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.WHATSAPP_ACCESS_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  messaging_product: 'whatsapp',\n  recipient_type: 'individual',\n  to: $('Code — Normalizar Teléfono E.164 (AR)').item.json.telefonoE164,\n  type: 'template',\n  template: {\n    name: 'recordatorio_turno',\n    language: { code: 'es_AR' },\n    components: [\n      {\n        type: 'header',\n        parameters: [\n          { type: 'image', image: { id: $json.id } }\n        ]\n      }\n    ]\n  }\n}) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000015",
+      "name": "HTTP Request — Enviar Plantilla recordatorio_turno",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3080,
+        300
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Consolida las métricas de la corrida leyendo la salida de cada rama final.\nconst leer = (nombre) => {\n  try {\n    return $(nombre).all();\n  } catch (e) {\n    return [];\n  }\n};\n\nconst turnos = leer('Code — Parsear Turno (Hora y Cliente)');\nconst enviadosItems = leer('HTTP Request — Enviar Plantilla recordatorio_turno');\nconst omitidosTelefono = leer('Set — Registrar Turno Omitido');\nconst omitidosImagen = leer('Set — Registrar Imagen Faltante');\n\nconst exitoso = (j) => !j.error && Array.isArray(j.messages) && j.messages.length > 0;\nconst enviados = enviadosItems.filter((i) => exitoso(i.json));\nconst erroresEnvio = enviadosItems.filter((i) => !exitoso(i.json));\n\nconst detalle = (items) =>\n  items.map((i) => ({\n    horario: i.json.horario || '',\n    cliente: i.json.nombreCliente || '',\n    archivoDrive: i.json.archivoDrive || '',\n    motivo: i.json.motivo || i.json.motivoError || (i.json.error ? String(i.json.error.message || i.json.error) : ''),\n  }));\n\nlet fechaMañana = '';\ntry {\n  fechaMañana = $('Code — Calcular Ventana de Mañana').first().json.fechaMañana;\n} catch (e) {}\n\nreturn [\n  {\n    json: {\n      fechaMañana,\n      turnosValidos: turnos.length,\n      enviados: enviados.length,\n      omitidosPorTelefono: omitidosTelefono.length,\n      omitidosPorImagen: omitidosImagen.length,\n      erroresEnvio: erroresEnvio.length,\n      detalleOmitidosTelefono: detalle(omitidosTelefono),\n      detalleOmitidosImagen: detalle(omitidosImagen),\n      detalleErroresEnvio: detalle(erroresEnvio),\n      generadoEn: new Date().toISOString(),\n    },\n  },\n];"
+      },
+      "id": "a0b1c2d3-0000-4000-8000-000000000016",
+      "name": "Code — Resumen Diario de Envíos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3360,
+        420
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger — Diario 18:00": {
+      "main": [
+        [
+          {
+            "node": "Code — Calcular Ventana de Mañana",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Calcular Ventana de Mañana": {
+      "main": [
+        [
+          {
+            "node": "Google Calendar — Leer Turnos de Mañana",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Calendar — Leer Turnos de Mañana": {
+      "main": [
+        [
+          {
+            "node": "Code — Parsear Turno (Hora y Cliente)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Parsear Turno (Hora y Cliente)": {
+      "main": [
+        [
+          {
+            "node": "Google Contacts — Buscar Contacto",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Contacts — Buscar Contacto": {
+      "main": [
+        [
+          {
+            "node": "Code — Normalizar Teléfono E.164 (AR)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code — Normalizar Teléfono E.164 (AR)": {
+      "main": [
+        [
+          {
+            "node": "IF — ¿Teléfono Válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF — ¿Teléfono Válido?": {
+      "main": [
+        [
+          {
+            "node": "Google Drive — Buscar Imagen del Horario",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set — Registrar Turno Omitido",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Drive — Buscar Imagen del Horario": {
+      "main": [
+        [
+          {
+            "node": "IF — ¿Imagen Encontrada?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF — ¿Imagen Encontrada?": {
+      "main": [
+        [
+          {
+            "node": "Google Drive — Descargar Imagen PNG",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Set — Registrar Imagen Faltante",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Google Drive — Descargar Imagen PNG": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request — Subir Imagen a WhatsApp Cloud API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request — Subir Imagen a WhatsApp Cloud API": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request — Enviar Plantilla recordatorio_turno",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request — Enviar Plantilla recordatorio_turno": {
+      "main": [
+        [
+          {
+            "node": "Code — Resumen Diario de Envíos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set — Registrar Turno Omitido": {
+      "main": [
+        [
+          {
+            "node": "Code — Resumen Diario de Envíos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set — Registrar Imagen Faltante": {
+      "main": [
+        [
+          {
+            "node": "Code — Resumen Diario de Envíos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Argentina/Cordoba"
+  },
+  "versionId": "6f1c2a4e-8b3d-4c5e-9a7f-0d1e2f3a4b5c",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
